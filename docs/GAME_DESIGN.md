@@ -183,24 +183,19 @@ read scripts.
 ## Architecture
 
 ```
-            prompt                    POST /job
- client  ───────────►  SpacetimeDB  ───────────►  agent worker ──► model API
- (Bevy)  ◄───────────    module     ◄─────────── (Cloudflare)
-          game state,   (server/)    deliver_script
-          match frames  validates    (HTTP reducer call)
+            prompt                     prompt
+ client  ───────────►  SpacetimeDB  ───────────►  model API
+ (Bevy)  ◄───────────    module     ◄───────────
+          game state,   (server/)     Lua script
+          match frames  validates
 ```
 
 | Crate | What it is |
 | --- | --- |
 | `sim/` | The rules, the sandboxed Lua runtime and the match loop. Pure Rust, no I/O. |
-| `server/` | SpacetimeDB module: tables, reducers, phase timers. Links `sim`. |
+| `server/` | SpacetimeDB module: tables, reducers, phase timers, and the agent that turns a prompt into Lua with a model (Claude or any OpenAI-format API). Links `sim`. |
 | `bindings/` | Generated client bindings for the module (`make bindings`). |
 | `client/` | Bevy client, desktop and browser. |
-| `worker/` | The agent: a Cloudflare Worker (TypeScript) that turns a prompt into Lua with a model (Claude or any OpenAI-format API). |
-
-The module, the worker and the client all log to one Axiom dataset (see
-"Logging" in the README). The module and the worker send their own events; the
-client's go through the worker, which holds the token.
 
 Decisions worth knowing about:
 
@@ -221,24 +216,23 @@ Decisions worth knowing about:
   no string concatenation, the one operation that can allocate without bound
   between two checks. The worst script we could write keeps a four-bot,
   two-minute match under half a second (`sim/tests/sandbox.rs`).
-- **The agent is a Cloudflare Worker, not part of the module.** A SpacetimeDB
-  module can only make HTTP calls that finish within 500 ms, far too short for
-  a model to write code. So the module only *pokes* the Worker (`POST /job`,
-  answered at once) and the Worker calls the `deliver_script` reducer over
-  SpacetimeDB's HTTP API when the model is done. Both directions carry
-  `AGENT_SECRET`. A Worker costs nothing while idle and waiting on the model
-  is not billed, which is why it is cheap.
-- **The module is the only judge of a script.** The Worker does no checking
-  and keeps no state. `deliver_script` validates the Lua with the sim. A valid
-  script makes the player ready. An invalid one is sent back to the Worker
-  with the error for one more try; until a script passes, the player just
-  stays "generating". After the last failed try, or 45 s without an answer,
-  the submission fails and the player can prompt again.
+- **The agent is part of the module.** Reducers cannot make HTTP calls, so
+  `submit_prompt` only queues the call and a scheduled procedure
+  (`notify_agent`) asks the model, which may take up to a minute. No
+  transaction is open meanwhile, so the rest of the game carries on. The host
+  runs a limited number of procedures at once (one per CPU core by default);
+  further calls wait their turn.
+- **The module is the only judge of a script.** `server/src/agent.rs` does no
+  checking. `deliver_script` validates the Lua with the sim. A valid script
+  makes the player ready. An invalid one is sent back to the model with the
+  error for one more try; until a script passes, the player just stays
+  "generating". After the last failed try the submission fails and the player
+  can prompt again.
 - **Small, fast models by default** (`claude-haiku-5-5`, `gpt-6-luna`). A bot
   script is a small task and everyone is waiting on the slowest agent.
-- **Only the agent hands in scripts.** `deliver_script` needs `AGENT_SECRET`
-  and there is no other way in, so every bot in a match was written from a
-  prompt.
+- **Only the agent hands in scripts.** No reducer takes one: a script only
+  gets in through the module's own model call, so every bot in a match was
+  written from a prompt.
 - **Every table is private.** Clients read through views that answer for the
   caller: their own player row, and the room they are in (`my_room`,
   `room_players`, `room_submissions`, `match_frames`, `match_faults`). There
@@ -271,10 +265,10 @@ Decisions worth knowing about:
   the settings until the owner is back or the room empties.
 - **Identity**: the browser keeps your player for the tab session; the desktop
   client is a new player on every launch.
-- **Agent time limit**: the Worker finishes in the background after answering
-  the module, where Cloudflare allows about 30 s. Fine for a small model; a
-  slow one would need a Cloudflare Queue.
-- **Who pays for the agent?** One shared API key on the worker today. Options:
+- **Agent queue**: the host runs only so many model calls at once (one per
+  CPU core by default). With many players prompting together the last ones
+  wait for a free slot before their call even starts.
+- **Who pays for the agent?** One shared API key in the module today. Options:
   bring your own key, or per-player budgets.
 - **Agent depth**: today the agent is a single model call. It could become a
   real agent that tests its bot against the house bot before delivering.

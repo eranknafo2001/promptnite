@@ -13,8 +13,6 @@ pub mod agent_job_type;
 pub mod bot_action_type;
 pub mod bot_frame_type;
 pub mod bot_script_type;
-pub mod deliver_script_reducer;
-pub mod fail_job_reducer;
 pub mod frame_type;
 pub mod job_timeout_type;
 pub mod join_reducer;
@@ -48,8 +46,6 @@ pub use agent_job_type::AgentJob;
 pub use bot_action_type::BotAction;
 pub use bot_frame_type::BotFrame;
 pub use bot_script_type::BotScript;
-pub use deliver_script_reducer::deliver_script;
-pub use fail_job_reducer::fail_job;
 pub use frame_type::Frame;
 pub use job_timeout_type::JobTimeout;
 pub use join_reducer::join;
@@ -84,35 +80,12 @@ pub use teleporter_type::Teleporter;
 /// to indicate which reducer caused the event.
 
 pub enum Reducer {
-    AddTeleporter {
-        x: f32,
-        y: f32,
-    },
-    DeliverScript {
-        secret: String,
-        job_id: u64,
-        script: String,
-    },
-    FailJob {
-        secret: String,
-        job_id: u64,
-        error: String,
-    },
-    Join {
-        name: String,
-        room: String,
-    },
+    AddTeleporter { x: f32, y: f32 },
+    Join { name: String, room: String },
     NextRound,
-    RemoveTeleporter {
-        number: u32,
-    },
-    SetRoomSettings {
-        match_secs: u32,
-        house_bot: bool,
-    },
-    SubmitPrompt {
-        prompt: String,
-    },
+    RemoveTeleporter { number: u32 },
+    SetRoomSettings { match_secs: u32, house_bot: bool },
+    SubmitPrompt { prompt: String },
 }
 
 impl __sdk::InModule for Reducer {
@@ -123,8 +96,6 @@ impl __sdk::Reducer for Reducer {
     fn reducer_name(&self) -> &'static str {
         match self {
             Reducer::AddTeleporter { .. } => "add_teleporter",
-            Reducer::DeliverScript { .. } => "deliver_script",
-            Reducer::FailJob { .. } => "fail_job",
             Reducer::Join { .. } => "join",
             Reducer::NextRound => "next_round",
             Reducer::RemoveTeleporter { .. } => "remove_teleporter",
@@ -142,24 +113,6 @@ impl __sdk::Reducer for Reducer {
                     y: y.clone(),
                 })
             }
-            Reducer::DeliverScript {
-                secret,
-                job_id,
-                script,
-            } => __sats::bsatn::to_vec(&deliver_script_reducer::DeliverScriptArgs {
-                secret: secret.clone(),
-                job_id: job_id.clone(),
-                script: script.clone(),
-            }),
-            Reducer::FailJob {
-                secret,
-                job_id,
-                error,
-            } => __sats::bsatn::to_vec(&fail_job_reducer::FailJobArgs {
-                secret: secret.clone(),
-                job_id: job_id.clone(),
-                error: error.clone(),
-            }),
             Reducer::Join { name, room } => __sats::bsatn::to_vec(&join_reducer::JoinArgs {
                 name: name.clone(),
                 room: room.clone(),
