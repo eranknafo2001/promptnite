@@ -11,25 +11,24 @@
 //!
 //!   Prompting --all scripts ready--> Countdown --3s--> Fighting --match length--> Results --owner clicks Next round--> Prompting
 //!
-//! The LLM call does *not* happen here: a module's HTTP requests are cut off
-//! after 500 ms. Instead the module pokes an agent worker (`worker/`, a
-//! Cloudflare Worker) and the worker calls back:
+//! The model that writes the bots is called from here too. Reducers can't do
+//! HTTP, so a prompt is queued and a procedure makes the call:
 //!
-//!   submit_prompt ──► agent_call (scheduled) ──► notify_agent ── POST /job ──► worker
-//!   deliver_script / fail_job  ◄───────────── HTTP reducer call ◄───────────── worker
+//!   submit_prompt ──► agent_call (scheduled) ──► notify_agent ──► model API
 //!
-//! The worker is a dumb pipe to the model. Everything that decides whether a
+//! `agent.rs` is a dumb pipe to the model. Everything that decides whether a
 //! script is acceptable lives here: `deliver_script` validates the Lua, sends
-//! an invalid script back to the worker with the error for another try, and
+//! an invalid script back to the model with the error for another try, and
 //! only marks the player ready once a script passed.
 //!
-//! What happens is logged with `emit`, which also ships it to Axiom when a
-//! token is configured; see "Logging" below.
+//! What happens is logged with `emit`, to the module's own log
+//! (`spacetime logs`, or the database's page on spacetimedb.com).
 //!
 //! What clients may see: every table is private. Clients subscribe to the
 //! views at the bottom of this file, which show a caller the room they are in
 //! and nothing else, and hold a match back until its fight starts.
 
+mod agent;
 #[cfg(target_arch = "wasm32")]
 mod entropy;
 
@@ -39,10 +38,8 @@ use log::Level;
 use promptnite_sim::{self as sim, rules};
 use serde_json::{Value, json};
 use spacetimedb::{
-    Identity, ProcedureContext, ReducerContext, ScheduleAt, SpacetimeType, Table, TimeDuration,
-    Timestamp, ViewContext,
-    http::{Request, Timeout},
-    procedure, reducer, table, view,
+    Identity, ProcedureContext, ReducerContext, ScheduleAt, SpacetimeType, Table, Timestamp,
+    ViewContext, procedure, reducer, table, view,
 };
 
 const COUNTDOWN: Duration = Duration::from_secs(3);
@@ -58,25 +55,13 @@ const NO_ROOM: u32 = 0;
 
 /// How many scripts the agent may write for one prompt before we give up.
 const MAX_ATTEMPTS: u32 = 2;
-/// How long one attempt may take before the job is failed. A Cloudflare
-/// Worker gets about 30 s of background time, so nothing arrives after this.
-const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(45);
-/// The worker only has to acknowledge the job, not finish it.
-const NOTIFY_TIMEOUT: Duration = Duration::from_millis(450);
+/// A model call that has not reported back this long after it started is
+/// given up on. `notify_agent` normally reports its own failures, the model
+/// timing out included; this only catches a call that died on the way.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_SCRIPT_CHARS: usize = 20_000;
 const MAX_ERROR_CHARS: usize = 300;
 
-/// Log events wait this long for company, so a burst goes out as one request.
-const LOG_SHIP_DELAY: Duration = Duration::from_secs(2);
-/// How long to wait before trying again when Axiom could not be reached.
-const LOG_RETRY_DELAY: Duration = Duration::from_secs(30);
-/// Events per request. A request has to finish within the 500 ms HTTP limit.
-const LOG_BATCH: usize = 500;
-/// With this many events waiting (Axiom is down), new ones are not kept.
-const MAX_PENDING_LOGS: u64 = 5_000;
-const AXIOM_TIMEOUT: Duration = Duration::from_millis(450);
-const DEFAULT_AXIOM_DOMAIN: &str = "us-east-1.aws.edge.axiom.co";
-const DEFAULT_AXIOM_DATASET: &str = "promptnite";
 /// A player may send a prompt this often. Each one replaces the last and
 /// starts a model call.
 const PROMPT_INTERVAL: Duration = Duration::from_secs(1);
@@ -99,22 +84,19 @@ const HOUSE_BOT_ID: u32 = 0;
 
 // Environment --------------------------------------------------------------
 
-/// Set at publish time: `AGENT_URL=... AGENT_SECRET=... spacetime publish ...`.
+/// Set at publish time: `ANTHROPIC_API_KEY=... spacetime publish ...`.
 #[spacetimedb::env]
 pub struct Env {
-    /// Base URL of the agent worker, e.g. `https://promptnite-agent.you.workers.dev`.
-    /// When unset there is no agent and every prompt gets the example bot.
-    pub AGENT_URL: Option<String>,
-    /// Shared secret: sent to the worker with each job, and required back
-    /// from it in `deliver_script` / `fail_job`.
-    pub AGENT_SECRET: Option<String>,
-    /// An Axiom API token that may ingest into the dataset. When unset, log
-    /// events only go to the module's own log (`spacetime logs`).
-    pub AXIOM_TOKEN: Option<String>,
-    /// Defaults to `promptnite`.
-    pub AXIOM_DATASET: Option<String>,
-    /// The dataset's edge deployment. Defaults to Axiom's US one.
-    pub AXIOM_DOMAIN: Option<String>,
+    /// The model that writes the bots: one of these two keys. With neither
+    /// there is no agent and every prompt gets the example bot.
+    pub ANTHROPIC_API_KEY: Option<String>,
+    pub OPENAI_API_KEY: Option<String>,
+    /// `anthropic` or `openai`, when both keys are set.
+    pub PROMPTNITE_PROVIDER: Option<String>,
+    /// Any other model of that provider than the default.
+    pub PROMPTNITE_MODEL: Option<String>,
+    /// Another service that speaks the OpenAI Chat Completions format.
+    pub OPENAI_BASE_URL: Option<String>,
 }
 
 // Tables -------------------------------------------------------------------
@@ -243,11 +225,11 @@ pub struct BotScript {
     script: String,
 }
 
-/// A prompt the agent worker is turning into a script. Private.
+/// A prompt the agent is turning into a script. Private.
 #[table(accessor = agent_job)]
 pub struct AgentJob {
-    /// What the worker calls back with. A new prompt gets a new id, so an
-    /// answer to an old prompt can't land on the new one.
+    /// A new prompt gets a new id, so an answer to an old prompt can't land
+    /// on the new one.
     #[primary_key]
     #[auto_inc]
     id: u64,
@@ -259,8 +241,8 @@ pub struct AgentJob {
     attempt: u32,
 }
 
-/// Outbox: one row per HTTP request to the agent worker. Reducers can't do
-/// HTTP, so they insert here and the `notify_agent` procedure sends it.
+/// Outbox: one row per model call. Reducers can't do HTTP, so they insert
+/// here and the `notify_agent` procedure makes the call.
 #[table(accessor = agent_call, scheduled(notify_agent))]
 pub struct AgentCall {
     #[primary_key]
@@ -277,7 +259,7 @@ pub struct AgentCall {
     rejected_error: String,
 }
 
-/// Fails a job whose worker never answered.
+/// Fails a job whose model call never reported back.
 #[table(accessor = job_timeout, scheduled(expire_job))]
 pub struct JobTimeout {
     #[primary_key]
@@ -373,21 +355,22 @@ pub struct MatchFault {
     message: String,
 }
 
-/// Outbox: log events on their way to Axiom. Private.
+// Not used any more: logs were once sent on to a logging service from these
+// two tables. A hosted database cannot drop a scheduled table at all, nor any
+// table that still has rows, so they and the procedure stay until the
+// database is recreated.
+
 #[table(accessor = log_event)]
 pub struct LogEvent {
     #[primary_key]
     #[auto_inc]
     id: u64,
     time: Timestamp,
-    /// `error`, `warn`, `info`, ...
     level: String,
     message: String,
-    /// A JSON object: the ids and numbers that go with the message.
     fields: String,
 }
 
-/// A pending run of `ship_logs`. There is one while events are waiting.
 #[table(accessor = log_shipment, scheduled(ship_logs))]
 pub struct LogShipment {
     #[primary_key]
@@ -395,6 +378,9 @@ pub struct LogShipment {
     scheduled_id: u64,
     scheduled_at: ScheduleAt,
 }
+
+#[procedure]
+pub fn ship_logs(_ctx: &mut ProcedureContext, _shipment: LogShipment) {}
 
 /// When a player last sent a prompt. Private.
 #[table(accessor = prompt_limit)]
@@ -439,7 +425,6 @@ pub fn client_disconnected(ctx: &ReducerContext) {
         let room_id = player.room_id;
         if player.online {
             emit(
-                ctx,
                 Level::Info,
                 "player left",
                 json!({ "player_id": player.id, "room_id": room_id }),
@@ -562,7 +547,6 @@ pub fn join(ctx: &ReducerContext, name: String, room: String) -> Result<(), Stri
     };
 
     emit(
-        ctx,
         Level::Info,
         "player joined",
         json!({
@@ -615,7 +599,6 @@ pub fn set_room_settings(
     }
     let room_id = room.id;
     emit(
-        ctx,
         Level::Info,
         "room settings changed",
         json!({ "player_id": player.id, "room_id": room_id, "match_secs": match_secs, "house_bot": house_bot }),
@@ -690,7 +673,6 @@ pub fn add_teleporter(ctx: &ReducerContext, x: f32, y: f32) -> Result<(), String
         .find(|n| pads.iter().all(|pad| pad.number != *n))
         .expect("fewer pads than numbers");
     emit(
-        ctx,
         Level::Info,
         "teleporter added",
         json!({ "player_id": player.id, "room_id": room.id, "number": number, "x": x, "y": y }),
@@ -713,7 +695,6 @@ pub fn remove_teleporter(ctx: &ReducerContext, number: u32) -> Result<(), String
         return Err(format!("There is no teleporter {number}"));
     }
     emit(
-        ctx,
         Level::Info,
         "teleporter removed",
         json!({ "player_id": player.id, "room_id": room.id, "number": number }),
@@ -784,16 +765,15 @@ pub fn submit_prompt(ctx: &ReducerContext, prompt: String) -> Result<(), String>
 
     if let Some(script) = kept {
         emit(
-            ctx,
             Level::Info,
             "script reused",
             json!({ "player_id": player.id, "room_id": room.id, "round": room.round }),
         );
         return accept_script(ctx, player.id, script);
     }
-    if agent_url(ctx).is_none() {
+    if !agent_config(ctx).has_key() {
         // No agent configured: everyone gets the example bot, so the game
-        // loop can be tried without a worker or an API key.
+        // loop can be tried without an API key.
         return accept_script(ctx, player.id, sim::EXAMPLE_SCRIPT.to_string());
     }
     if !take_agent_call(ctx) {
@@ -808,7 +788,6 @@ pub fn submit_prompt(ctx: &ReducerContext, prompt: String) -> Result<(), String>
     });
     // The prompt itself is the player's and stays out of the logs.
     emit(
-        ctx,
         Level::Info,
         "prompt submitted",
         json!({
@@ -823,12 +802,16 @@ pub fn submit_prompt(ctx: &ReducerContext, prompt: String) -> Result<(), String>
     Ok(())
 }
 
-// Agent worker ------------------------------------------------------------
+// Agent -------------------------------------------------------------------
 
-/// Sends one job to the agent worker. Runs from the `agent_call` schedule.
+/// Asks the model for one job's script. Runs from the `agent_call` schedule.
 ///
-/// The worker answers "accepted" straight away and calls `deliver_script` or
-/// `fail_job` when the model is done, so this fits the 500 ms HTTP limit.
+/// The model call takes many seconds and no transaction is open while it
+/// runs, so anything may have happened to the job by the time it answers.
+///
+/// The name is from when this only passed the job on to a worker that made
+/// the call. It stays, because SpacetimeDB cannot change which procedure an
+/// existing table schedules.
 #[procedure]
 pub fn notify_agent(ctx: &mut ProcedureContext, call: AgentCall) {
     // Scheduled procedures are callable by anyone unless we check.
@@ -836,67 +819,92 @@ pub fn notify_agent(ctx: &mut ProcedureContext, call: AgentCall) {
         log::warn!("notify_agent called by {}", ctx.sender());
         return;
     }
-    let (Some(url), Some(secret)) = (ctx.env.AGENT_URL(), ctx.env.AGENT_SECRET()) else {
-        return;
-    };
+    let job_id = call.job_id;
 
-    let mut body = json!({
-        "job_id": call.job_id,
-        "prompt": call.prompt,
-    });
-    if !call.rejected_script.is_empty() {
-        body["rejected"] = json!({
-            "script": call.rejected_script,
-            "error": call.rejected_error,
+    // The host runs a limited number of procedures at once, so this call may
+    // have waited its turn. The time an attempt may take counts from here.
+    let started = ctx.with_tx(|tx| {
+        let job = tx.db.agent_job().id().find(job_id)?;
+        tx.db.job_timeout().insert(JobTimeout {
+            scheduled_id: 0,
+            scheduled_at: ScheduleAt::Time(tx.timestamp + ATTEMPT_TIMEOUT),
+            job_id,
+            attempt: job.attempt,
         });
-    }
-    let request = Request::builder()
-        .uri(format!("{}/job", url.trim_end_matches('/')))
-        .method("POST")
-        .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {secret}"))
-        .extension(Timeout::from(TimeDuration::from(NOTIFY_TIMEOUT)))
-        .body(body.to_string());
-
-    let problem = match request {
-        Err(err) => Some(format!("bad AGENT_URL: {err}")),
-        Ok(request) => match ctx.http.send(request) {
-            Ok(response) if response.status().is_success() => None,
-            Ok(response) => Some(format!("it answered {}", response.status())),
-            Err(err) => Some(err.to_string()),
-        },
+        Some((job.attempt, tx.timestamp))
+    });
+    let Some((attempt, started_at)) = started else {
+        return; // the player resubmitted or the round moved on meanwhile
     };
-    if let Some(problem) = problem {
-        let job_id = call.job_id;
+
+    let config = agent::Config {
+        provider: ctx.env.PROMPTNITE_PROVIDER().unwrap_or_default(),
+        model: ctx.env.PROMPTNITE_MODEL().unwrap_or_default(),
+        anthropic_api_key: ctx.env.ANTHROPIC_API_KEY().unwrap_or_default(),
+        openai_api_key: ctx.env.OPENAI_API_KEY().unwrap_or_default(),
+        openai_base_url: ctx.env.OPENAI_BASE_URL().unwrap_or_default(),
+    };
+    let rejected = (!call.rejected_script.is_empty()).then_some(agent::Rejected {
+        script: &call.rejected_script,
+        error: &call.rejected_error,
+    });
+    let result = agent::write_script(&ctx.http, &config, &call.prompt, rejected.as_ref());
+
+    // Only the attempt this call was made for may be answered: the job can be
+    // gone, and `expire_job` gives up on a call that takes too long.
+    let current = |tx: &ReducerContext| {
+        tx.db
+            .agent_job()
+            .id()
+            .find(job_id)
+            .filter(|job| job.attempt == attempt)
+    };
+    let delivered = ctx.try_with_tx(|tx| {
+        let Some(job) = current(tx) else {
+            return Ok(());
+        };
+        let ms = tx
+            .timestamp
+            .duration_since(started_at)
+            .map_or(0, |took| took.as_millis());
+        match &result {
+            Ok(script) => {
+                emit(
+                    Level::Info,
+                    "script written",
+                    json!({ "job_id": job_id, "attempt": attempt, "ms": ms, "script_chars": script.chars().count() }),
+                );
+                deliver_script(tx, job, script.clone())
+            }
+            Err(error) => {
+                emit(
+                    Level::Warn,
+                    "agent failed",
+                    json!({ "job_id": job_id, "attempt": attempt, "ms": ms }),
+                );
+                fail(tx, job, error.chars().take(MAX_ERROR_CHARS).collect());
+                Ok(())
+            }
+        }
+    });
+    // Whatever `deliver_script` wrote is undone; the player still gets an answer.
+    if let Err(error) = delivered {
+        log::error!("could not deliver the script of job {job_id}: {error}");
         ctx.with_tx(|tx| {
-            emit(
-                tx,
-                Level::Error,
-                "agent worker unreachable",
-                json!({ "job_id": job_id, "player_id": call.player_id, "problem": problem }),
-            );
-            if let Some(job) = tx.db.agent_job().id().find(job_id) {
-                fail(tx, job, "Could not reach the agent. Try again.".into());
+            if let Some(job) = current(tx) {
+                fail(tx, job, "The agent ran into a problem. Try again.".into());
             }
         });
     }
 }
 
-/// The agent wrote a script. Called by the worker over HTTP.
+/// The agent wrote a script.
 ///
 /// This is the only place a generated script is judged. A valid one makes the
-/// player ready. An invalid one goes back to the worker together with the
+/// player ready. An invalid one goes back to the model together with the
 /// error; the player stays "generating" and nothing else changes until a
 /// script passes or the attempts run out.
-#[reducer]
-pub fn deliver_script(
-    ctx: &ReducerContext,
-    secret: String,
-    job_id: u64,
-    script: String,
-) -> Result<(), String> {
-    let job = job_for_worker(ctx, &secret, job_id)?;
-
+fn deliver_script(ctx: &ReducerContext, job: AgentJob, script: String) -> Result<(), String> {
     let verdict = if script.chars().count() > MAX_SCRIPT_CHARS {
         Err(format!(
             "the script is longer than {MAX_SCRIPT_CHARS} characters"
@@ -907,7 +915,6 @@ pub fn deliver_script(
     match verdict {
         Ok(()) => {
             emit(
-                ctx,
                 Level::Info,
                 "script accepted",
                 json!({
@@ -926,7 +933,6 @@ pub fn deliver_script(
                 return Ok(());
             }
             emit(
-                ctx,
                 Level::Warn,
                 "script rejected, asking again",
                 json!({
@@ -954,20 +960,6 @@ pub fn deliver_script(
     }
 }
 
-/// The agent could not produce a script (API error, refusal, ...).
-#[reducer]
-pub fn fail_job(
-    ctx: &ReducerContext,
-    secret: String,
-    job_id: u64,
-    error: String,
-) -> Result<(), String> {
-    let job = job_for_worker(ctx, &secret, job_id)?;
-    let error: String = error.chars().take(MAX_ERROR_CHARS).collect();
-    fail(ctx, job, error);
-    Ok(())
-}
-
 #[reducer]
 pub fn expire_job(ctx: &ReducerContext, timeout: JobTimeout) -> Result<(), String> {
     if ctx.sender() != ctx.database_identity() {
@@ -983,8 +975,13 @@ pub fn expire_job(ctx: &ReducerContext, timeout: JobTimeout) -> Result<(), Strin
     Ok(())
 }
 
-fn agent_url(ctx: &ReducerContext) -> Option<String> {
-    ctx.env.AGENT_URL().filter(|url| !url.is_empty())
+/// Just enough of the model settings to tell whether there is an agent.
+fn agent_config(ctx: &ReducerContext) -> agent::Config {
+    agent::Config {
+        anthropic_api_key: ctx.env.ANTHROPIC_API_KEY().unwrap_or_default(),
+        openai_api_key: ctx.env.OPENAI_API_KEY().unwrap_or_default(),
+        ..Default::default()
+    }
 }
 
 /// Count one model call against the database-wide budget. `false` when the
@@ -1024,7 +1021,7 @@ fn take_agent_call(ctx: &ReducerContext) -> bool {
     true
 }
 
-/// Queue the HTTP request for this job's current attempt, plus its timeout.
+/// Queue the model call for this job's current attempt.
 fn call_agent(
     ctx: &ReducerContext,
     job: &AgentJob,
@@ -1041,23 +1038,6 @@ fn call_agent(
         rejected_script,
         rejected_error,
     });
-    ctx.db.job_timeout().insert(JobTimeout {
-        scheduled_id: 0,
-        scheduled_at: ScheduleAt::Time(ctx.timestamp + ATTEMPT_TIMEOUT),
-        job_id: job.id,
-        attempt: job.attempt,
-    });
-}
-
-/// Check the shared secret and find the job the worker is reporting on.
-fn job_for_worker(ctx: &ReducerContext, secret: &str, job_id: u64) -> Result<AgentJob, String> {
-    match ctx.env.AGENT_SECRET() {
-        Some(expected) if !expected.is_empty() && expected == secret => {}
-        _ => return Err("Wrong agent secret".into()),
-    }
-    ctx.db.agent_job().id().find(job_id).ok_or_else(|| {
-        "No such job (the player resubmitted, it timed out or the round moved on)".into()
-    })
 }
 
 /// A validated script: store it, mark the player ready, maybe start the match.
@@ -1094,7 +1074,6 @@ fn accept_script(ctx: &ReducerContext, player_id: u32, script: String) -> Result
 
 fn fail(ctx: &ReducerContext, job: AgentJob, error: String) {
     emit(
-        ctx,
         Level::Warn,
         "job failed",
         json!({
@@ -1220,7 +1199,6 @@ fn try_start_match(ctx: &ReducerContext, room_id: u32) {
     let faults = outcome.faults.len();
     for fault in outcome.faults {
         emit(
-            ctx,
             Level::Warn,
             "bot script fault",
             json!({
@@ -1242,7 +1220,6 @@ fn try_start_match(ctx: &ReducerContext, room_id: u32) {
 
     let match_ticks = outcome.frames.last().map_or(0, |frame| frame.tick);
     emit(
-        ctx,
         Level::Info,
         "match simulated",
         json!({
@@ -1325,140 +1302,11 @@ pub fn advance_phase(ctx: &ReducerContext, timer: PhaseTimer) -> Result<(), Stri
 }
 
 // Logging ------------------------------------------------------------------
-//
-// The module, the agent worker and the game client log to one Axiom dataset
-// with the same core fields (`source`, `level`, `message`, plus ids such as
-// `job_id`, `room_id` and `player_id`), so one query can follow a job or a
-// room across all three. The worker's half is in worker/src/log.ts.
-//
-// Reducers can't do HTTP, so `emit` writes to an outbox table and the
-// `ship_logs` procedure posts it to Axiom a moment later.
-//
-// One thing this cannot do: when a reducer fails or panics, its transaction is
-// rolled back and the events it emitted go with it. Those only show up in the
-// module's own log.
 
-/// Log something that happened. `fields` is a JSON object.
-fn emit(ctx: &ReducerContext, level: Level, message: &str, fields: Value) {
+/// Log something that happened, with the ids and numbers that go with it as
+/// a JSON object, so the module's log can be searched for a job or a room.
+fn emit(level: Level, message: &str, fields: Value) {
     log::log!(level, "{message} {fields}");
-    if ctx.env.AXIOM_TOKEN().is_none_or(|token| token.is_empty())
-        || ctx.db.log_event().count() >= MAX_PENDING_LOGS
-    {
-        return;
-    }
-    ctx.db.log_event().insert(LogEvent {
-        id: 0, // auto_inc
-        time: ctx.timestamp,
-        level: level.as_str().to_lowercase(),
-        message: message.to_string(),
-        fields: fields.to_string(),
-    });
-    if ctx.db.log_shipment().count() == 0 {
-        ship_logs_at(ctx, ctx.timestamp + LOG_SHIP_DELAY);
-    }
-}
-
-fn ship_logs_at(ctx: &ReducerContext, at: Timestamp) {
-    ctx.db.log_shipment().insert(LogShipment {
-        scheduled_id: 0,
-        scheduled_at: ScheduleAt::Time(at),
-    });
-}
-
-/// Posts waiting log events to Axiom. Runs from the `log_shipment` schedule.
-#[procedure]
-pub fn ship_logs(ctx: &mut ProcedureContext, shipment: LogShipment) {
-    // Scheduled procedures are callable by anyone unless we check.
-    if ctx.sender() != ctx.database_identity() {
-        return;
-    }
-    let token = ctx.env.AXIOM_TOKEN().unwrap_or_default();
-    let domain = ctx
-        .env
-        .AXIOM_DOMAIN()
-        .filter(|domain| !domain.is_empty())
-        .unwrap_or_else(|| DEFAULT_AXIOM_DOMAIN.into());
-    let dataset = ctx
-        .env
-        .AXIOM_DATASET()
-        .filter(|dataset| !dataset.is_empty())
-        .unwrap_or_else(|| DEFAULT_AXIOM_DATASET.into());
-
-    let batch = ctx.with_tx(|tx| {
-        let mut events: Vec<LogEvent> = tx.db.log_event().iter().collect();
-        events.sort_by_key(|event| event.id);
-        events.truncate(LOG_BATCH);
-        events
-    });
-    let body: Vec<Value> = batch
-        .iter()
-        .map(|event| {
-            let mut object = match serde_json::from_str(&event.fields) {
-                Ok(Value::Object(fields)) => fields,
-                _ => Default::default(),
-            };
-            if let Ok(time) = event.time.to_rfc3339() {
-                object.insert("_time".into(), time.into());
-            }
-            object.insert("source".into(), "module".into());
-            object.insert("level".into(), event.level.clone().into());
-            object.insert("message".into(), event.message.clone().into());
-            Value::Object(object)
-        })
-        .collect();
-
-    // Keep the events only when another try could work. Axiom answers 4xx for
-    // a bad token or dataset, and repeating that would fill the outbox.
-    let mut keep = false;
-    if !batch.is_empty() && !token.is_empty() {
-        let request = Request::builder()
-            .uri(format!("https://{domain}/v1/ingest/{dataset}"))
-            .method("POST")
-            .header("content-type", "application/json")
-            .header("authorization", format!("Bearer {token}"))
-            .extension(Timeout::from(TimeDuration::from(AXIOM_TIMEOUT)))
-            .body(Value::Array(body).to_string());
-        // Plain `log`, not `emit`: these are about the outbox itself.
-        match request.map(|request| ctx.http.send(request)) {
-            Ok(Ok(response)) if response.status().is_success() => {}
-            Ok(Ok(response)) if response.status().is_client_error() => log::error!(
-                "Axiom refused {} log events ({}): {}",
-                batch.len(),
-                response.status(),
-                response.into_body().into_string_lossy()
-            ),
-            Ok(Ok(response)) => {
-                log::warn!("Axiom answered {}, trying again later", response.status());
-                keep = true;
-            }
-            Ok(Err(err)) => {
-                log::warn!("could not reach Axiom, trying again later: {err}");
-                keep = true;
-            }
-            Err(err) => log::error!("bad AXIOM_DOMAIN or AXIOM_DATASET: {err}"),
-        }
-    }
-
-    ctx.with_tx(|tx| {
-        if !keep {
-            for event in &batch {
-                tx.db.log_event().id().delete(event.id);
-            }
-        }
-        tx.db
-            .log_shipment()
-            .scheduled_id()
-            .delete(shipment.scheduled_id);
-        // Events that arrived meanwhile saw this run's row and scheduled nothing.
-        if tx.db.log_event().count() > 0 && tx.db.log_shipment().count() == 0 {
-            let wait = if keep {
-                LOG_RETRY_DELAY
-            } else {
-                Duration::ZERO
-            };
-            ship_logs_at(tx, tx.timestamp + wait);
-        }
-    });
 }
 
 // Views --------------------------------------------------------------------
