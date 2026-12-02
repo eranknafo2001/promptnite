@@ -246,7 +246,9 @@ fn post(
         if err.contains("timed out") || err.contains("timeout") {
             TOO_SLOW.to_string()
         } else {
-            format!("Could not reach the model API: {err}")
+            // The text names the address that was asked: not for players.
+            log::warn!("could not reach the model API: {err}");
+            "Could not reach the model API. Try again.".to_string()
         }
     })?;
     let status = response.status().as_u16();
