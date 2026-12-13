@@ -347,7 +347,7 @@ fn run_chunk(
 }
 
 /// The `state` table handed to `tick`. Keep this in sync with the agent's
-/// system prompt (`worker/src/llm.ts`).
+/// system prompt (`server/src/agent_prompt.md`).
 fn build_state<'gc>(ctx: Context<'gc>, view: &BotView) -> Table<'gc> {
     let state = Table::new(&ctx);
     set(ctx, state, "tick", view.tick as i64);

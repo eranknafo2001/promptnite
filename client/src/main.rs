@@ -12,19 +12,17 @@
 //!   clipboard.rs  copy, cut and paste in the text boxes
 //!   theme.rs  colours, type sizes and boxes: the look in one place
 //!   sandbox.rs  every screen with made-up data and no server (`--sandbox`)
-//!   logs.rs   sends warnings, errors and panics to the central log
 
 mod arena;
 mod clipboard;
 mod fx;
-mod logs;
 mod net;
 mod sandbox;
 mod teleporter;
 mod theme;
 mod ui;
 
-use bevy::{asset::AssetMetaCheck, log::LogPlugin, prelude::*, winit::WinitSettings};
+use bevy::{asset::AssetMetaCheck, prelude::*, winit::WinitSettings};
 
 fn main() {
     let sandbox = sandbox::enabled();
@@ -53,10 +51,6 @@ fn main() {
                     }),
                     ..default()
                 })
-                .set(LogPlugin {
-                    custom_layer: logs::layer,
-                    ..default()
-                })
                 // The assets ship without `.meta` files, so never ask for one.
                 // Asking costs a request per asset in the browser, and a server
                 // that answers a missing file with a page instead of a 404
@@ -72,7 +66,6 @@ fn main() {
             teleporter::plugin,
             ui::plugin,
             clipboard::plugin,
-            logs::plugin,
         ));
     if sandbox {
         app.add_plugins(sandbox::plugin);

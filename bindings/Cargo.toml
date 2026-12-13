@@ -1,6 +1,6 @@
 [package]
 name = "promptnite-bindings"
-description = "Generated SpacetimeDB client bindings for the server module, shared by the game client and the agent worker."
+description = "Generated SpacetimeDB client bindings for the server module, used by the game client."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
